@@ -1991,6 +1991,7 @@ def sync_papers(conn, fetched_papers, translator, fetch_details=True, category=N
 
     # ---- Collect translation updates for updated_papers_json & report ----
     translation_updates = []
+    new_paper_id_set = set(new_paper_ids)
     for pid, up in by_paper_updates.items():
         r = row_map.get(pid) or {}
         paper_titles = {
@@ -2023,6 +2024,10 @@ def sync_papers(conn, fetched_papers, translator, fetch_details=True, category=N
                 'title_zh': paper_titles['title_zh'],
                 'fields': fields_changed,
             })
+            # 本次新增论文的翻译属于“新增”的一部分，随【新增论文】区域一并展示，
+            # 不再作为“仅翻译补全”重复计入更新清单。
+            if pid in new_paper_id_set:
+                continue
             existing = next((u for u in updated if u['paper_id'] == pid), None)
             if existing is None:
                 updated.append({
