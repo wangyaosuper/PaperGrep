@@ -2274,6 +2274,35 @@ def sync_papers(conn, fetched_papers, translator, fetch_details=True, category=N
             print(f"        ID: {pid}")
         print()
 
+    # --- Section B2: 点赞数变更清单（本轮） ---
+    likes_changed_list = []
+    for u in updated:
+        for ch in u.get('changes', []):
+            if ch.get('field') == 'likes':
+                try:
+                    before_v = int(ch.get('before', 0) or 0)
+                    after_v = int(ch.get('after', 0) or 0)
+                except Exception:
+                    before_v, after_v = 0, 0
+                likes_changed_list.append({
+                    'paper_id': u['paper_id'],
+                    'title': u.get('title_zh') or u.get('title_en') or u['paper_id'],
+                    'before': before_v,
+                    'after': after_v,
+                    'delta': after_v - before_v,
+                })
+                break
+    if likes_changed_list:
+        likes_changed_list.sort(key=lambda x: (-x['delta'], -(x['after'] or 0)))
+        print("-" * 80)
+        print(f"【B2】点赞数变更清单（本轮 {len(likes_changed_list)} 篇）")
+        print("-" * 80)
+        for i, it in enumerate(likes_changed_list, 1):
+            a = '↑' if it['delta'] > 0 else ('↓' if it['delta'] < 0 else '=')
+            print(f"  {i:>3}. {it['before']} → {it['after']}  ({a}{abs(it['delta'])})   {it['title'][:60]}")
+            print(f"        ID: {it['paper_id']}")
+        print()
+
     # --- Summary totals ---
     print("-" * 80)
     print("【C】变更统计汇总")
