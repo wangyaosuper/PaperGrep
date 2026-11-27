@@ -2139,16 +2139,22 @@ def sync_papers(conn, fetched_papers, translator, fetch_details=True, category=N
         print()
 
     # --- Section B: Updated papers ---
-    if updated:
+    # 仅浏览数变化（无点赞/评论/其他变更）的论文视为噪声，不在此清单展示
+    def _is_only_views_change(u):
+        fields = {ch.get('field', '') for ch in u.get('changes', [])}
+        return bool(fields) and fields <= {'views'}
+
+    display_updated = [u for u in updated if not _is_only_views_change(u)]
+    if display_updated:
         print("-" * 80)
-        print(f"【B】更新论文清单（{len(updated)} 篇）")
+        print(f"【B】更新论文清单（{len(display_updated)} 篇）")
         print("-" * 80)
         likes_changed_n = 0
         views_changed_n = 0
         comments_changed_n = 0
         likes_increased_total = 0
         views_increased_total = 0
-        for i, u in enumerate(updated, 1):
+        for i, u in enumerate(display_updated, 1):
             pid = u['paper_id']
             title = u.get('title_en') or pid
             cats = paper_categories.get(pid)
