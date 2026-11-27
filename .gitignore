@@ -1,0 +1,14 @@
+# Mac 系统文件
+.DS_Store
+
+# Python 缓存
+__pycache__/
+
+# 缓存目录
+cache/
+cache-robot/
+cache-self-driving/
+
+# 数据库和备份
+db/
+db_backup/
