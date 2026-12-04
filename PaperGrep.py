@@ -3158,7 +3158,9 @@ def build_arg_parser():
                    help='Enable verbose DEBUG-level logs for LLM calls, prompt assembly, raw responses, '
                         'and per-item translation results. Default off (only show INFO/WARN).')
     p.add_argument('--dir', type=str, default=None,
-                   help='Directory to scan for .webarchive files (default: cache/)')
+                   help='Directory to scan for .webarchive files (default: cache/). '
+                        '若目录名中含 "self-driving" 或 "robot"，会与 --category 做一致性校验；'
+                        '通用 cache/ 目录跳过校验。')
     p.add_argument('--no-details', action='store_true',
                    help='Skip per-paper detail page fetch (AI overview / comments / full abstract)')
     p.add_argument('--db', type=str, default=None,
@@ -3246,6 +3248,32 @@ def main():
     # --files take precedence over --dir
     if args.files:
         args.dir = None  # will collect files manually below
+
+    # --------------------------------------------------------
+    # --dir ↔ --category 一致性校验
+    #   目录名暗示类别时（cache-self-driving → self-driving，cache-robot → robot），
+    #   必须与 --category 一致，避免 self-driving / robot 错配。
+    #   通用缓存目录 cache/ 由用户手动混放，跳过校验。
+    # --------------------------------------------------------
+    if args.dir:
+        dir_base = os.path.basename(os.path.normpath(args.dir)).lower()
+        is_generic_cache = (dir_base == 'cache' or
+                            os.path.normpath(os.path.abspath(args.dir)) == os.path.normpath(CACHE_DIR))
+        if is_generic_cache:
+            print(f"[INFO] --dir 为通用缓存目录（用户手动管理），跳过 --category 一致性校验")
+        else:
+            inferred = None
+            if 'self-driving' in dir_base or 'selfdriving' in dir_base or 'self_driving' in dir_base:
+                inferred = 'self-driving'
+            elif 'robot' in dir_base:
+                inferred = 'robot'
+            if inferred and inferred != args.category:
+                print(f"[ERROR] --dir 目录名暗示类别为 '{inferred}'，与 --category {args.category} 不一致。")
+                print(f"        约定：cache-self-driving/ → self-driving，cache-robot/ → robot。")
+                print(f"        请确认目录与类别配对后再运行（通用 cache/ 不受此限制）。")
+                sys.exit(1)
+            elif inferred:
+                print(f"[OK]    --dir 目录名与 --category 一致：{dir_base} → {args.category}")
 
     print("=" * 80)
     print(f"PaperGrep 启动 — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
