@@ -172,7 +172,7 @@ def build_arg_parser():
     parser.add_argument("--yes", action="store_true",
                         help="传给 PaperGrep.py：跳过交互式审核，自动批准入库（默认仍需人工 y/N 确认）")
     parser.add_argument("--papers", type=int, default=None,
-                        help="传给 FetchWebArchive.py 的翻取篇数（默认沿用其自身默认值 55）")
+                        help="传给 FetchWebArchive.py 的翻取篇数（默认沿用其自身默认值 200）")
     parser.add_argument("--skip-fetch", action="store_true",
                         help="跳过抓取步骤，直接用现有 webarchive 进行分析")
     return parser

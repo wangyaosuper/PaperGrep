@@ -4,7 +4,7 @@
 FetchWebArchive.py — 一键抓取 alphaXiv 筛选页并保存为 Safari .webarchive
 
 用法：
-    python3 FetchWebArchive.py                   # 抓取全部 4 个目标（默认向下翻 55 篇）
+    python3 FetchWebArchive.py                   # 抓取全部 4 个目标（默认向下翻 200 篇）
     python3 FetchWebArchive.py --papers 60       # 指定翻取篇数
     python3 FetchWebArchive.py --only control    # 只抓某个目标（可重复/逗号分隔）
     python3 FetchWebArchive.py --headful         # 显示浏览器窗口（调试用）
@@ -232,8 +232,8 @@ def main():
         description="一键抓取 alphaXiv 筛选页并保存为 Safari .webarchive",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("--papers", type=int, default=55,
-                    help="每个页面向下翻取的论文篇数（默认 55）")
+    ap.add_argument("--papers", type=int, default=200,
+                    help="每个页面向下翻取的论文篇数（默认 200）")
     ap.add_argument("--only", default="",
                     help="只处理指定目标，逗号分隔（可选：self-driving, control, perception, robot）")
     ap.add_argument("--attempts", type=int, default=3,
