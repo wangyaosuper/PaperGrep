@@ -28,6 +28,24 @@ def _parse_categories_json(s):
 
 
 # ============================================================
+# 统计报表（由 paper_stats_report.py 生成）
+# ============================================================
+
+def build_stats_html(db_path):
+    """调用 paper_stats_report 生成统计看板 HTML。"""
+    if BASE_DIR not in sys.path:
+        sys.path.insert(0, BASE_DIR)
+    try:
+        from paper_stats_report import build_html
+    except Exception as e:
+        return f"<h1>统计报表模块不可用</h1><p>导入 paper_stats_report 失败：{e}</p>"
+    try:
+        return build_html(db_path)
+    except Exception as e:
+        return f"<h1>统计报表生成失败</h1><pre>{e}</pre>"
+
+
+# ============================================================
 # Database helpers
 # ============================================================
 
@@ -667,6 +685,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <button data-tab="papers">📄 论文</button>
     <button data-tab="comments">💬 评论</button>
     <button data-tab="runs">🏃 运行</button>
+    <button data-tab="stats">📈 统计</button>
     <button data-tab="schema">🗂  Schema</button>
   </nav>
 </header>
@@ -732,6 +751,7 @@ function loadTab() {
   if (state.tab === 'papers') return state.currentPaperId ? renderPaperDetail(state.currentPaperId) : renderPapers();
   if (state.tab === 'comments') return state.currentCommentId ? renderCommentDetail(state.currentCommentId) : (state.comments.paper_id ? renderComments() : renderComments());
   if (state.tab === 'runs') return state.currentRunId ? renderRunDetail(state.currentRunId) : renderRuns();
+  if (state.tab === 'stats') return renderStats();
   if (state.tab === 'schema') return renderSchema();
 }
 
@@ -1587,6 +1607,34 @@ function paginate(page, totalPages, onChange) {
   </div>`;
 }
 
+// ============================================================
+// Stats dashboard（由 paper_stats_report.py 生成）
+// ============================================================
+function renderStats() {
+  const btnStyle = 'padding:5px 12px;border:1px solid #d1d5db;background:#fff;border-radius:6px;'
+    + 'cursor:pointer;font-size:13px;color:#1f2937;text-decoration:none;display:inline-flex;align-items:center;';
+  const app = $('#app');
+  app.innerHTML = `
+    <div class="card" style="padding:0; overflow:hidden;">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:12px 16px; border-bottom:1px solid #e5e7eb;">
+        <div><b>📈 数据统计看板</b>
+          <span style="color:#64748b; font-size:13px; margin-left:8px;">导入日历 · 发布日期分布 · 类别占比</span>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button style="${btnStyle}" onclick="reloadStats()">🔄 重新生成</button>
+          <a style="${btnStyle}" href="/stats" target="_blank" rel="noopener">↗ 新窗口打开</a>
+        </div>
+      </div>
+      <iframe id="stats-frame" src="/stats" title="数据统计看板"
+        style="width:100%; height:calc(100vh - 200px); min-height:620px; border:0; display:block; background:#f6f8fb;"></iframe>
+    </div>`;
+}
+
+function reloadStats() {
+  const frame = $('#stats-frame');
+  if (frame) frame.src = '/stats?t=' + Date.now();
+}
+
 init();
 </script>
 </body>
@@ -1647,6 +1695,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == '/' or path == '/index.html':
                 return self._send_html(INDEX_HTML)
+            if path == '/stats':
+                return self._send_html(build_stats_html(self.db_path))
             if path.startswith('/api/'):
                 if path == '/api/stats':
                     return self._send_json(api_get_stats(conn))
