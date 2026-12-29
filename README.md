@@ -79,10 +79,12 @@ API Key 上跑，不上传、不托管、不联网留存。
   与 CS 子类两套参数口径）。
 - **JSON-LD 优先解析**：直接读 `<script type="application/ld+json">` 里的 `ItemList → ListItem → Article` 结构化元数据，
   比 CSS 选择器稳得多；再用 `extract_dom_papers` 兜底，两路结果合并去重（`extract_all_papers`）。
-- **详情页增强**（可关）：并发（6 线程）拉取每篇详情页，补全
+- **详情页增强**（可关）：用无头浏览器（Playwright）并发（默认 2 路）渲染每篇详情页，补全
   - **AI Overview / TL;DR** 智能摘要；
   - **完整摘要**（列表页 "View More" 会被截断，详情页取 meta description / og:description / JSON-LD 中最长者）；
   - **评论列表**（优先 `api.alphaxiv.org` 结构化接口，失败回退 DOM）。
+  - 说明：alphaXiv 详情页现置于 **Cloudflare 机器人挑战**之后，普通 `requests` 会收到 403 挑战页，
+    必须先经真实浏览器渲染放行，故详情页抓取依赖 `playwright`；`--no-details` 可整体跳过。
 
 ### 过滤与增量
 - **类别标记**：`--category self-driving|robot`，类别**可累加**（同一论文多轮入库可属多类）。
@@ -178,7 +180,8 @@ conda activate base
 # 主脚本依赖
 pip install requests beautifulsoup4 urllib3 dashscope openai
 
-# 仅当需要自己抓取网页存档时（FetchWebArchive.py）
+# Playwright：既用于网页存档采集（FetchWebArchive.py），
+# 也用于主脚本抓取详情页（AI Overview / 完整摘要 / 评论，需过 Cloudflare 挑战）
 pip install playwright && python3 -m playwright install chromium
 ```
 
@@ -563,9 +566,11 @@ JSON 协议要求顶层对象形如 `{"0": value0, "1": value1, ...}`；XML 协�
    列表页直接把结构化元数据写进 `<script type="application/ld+json">`，`likes / views / date / authors` 字段齐全，
    解析一次全部到手，远比一堆易碎的 class selector 稳。
 
-3. **"View More" 完整摘要怎么办？**
-   不去模拟 JS 点击，而是拉详情页，取 meta description / og:description / JSON-LD description 中最长者，
-   再与列表页短摘要取 max。最稳且不依赖浏览器。
+3. **"View More" 完整摘要 / AI Overview 怎么办？**
+   alphaXiv 详情页现在位于 **Cloudflare 机器人挑战**之后，`requests` 会被 403 拦截，因此改用无头
+   Playwright 渲染详情页，再取 meta description / og:description / JSON-LD description 中最长者作为完整摘要，
+   并解析服务端直出的 **AI Overview** 区块。多个页面并发过挑战时 renderer 偶发崩溃，代码对每篇独立重建
+   context 重试，并对首轮失败项降并发串行兜底。
 
 4. **为什么翻译要 batch + 索引？**
    20 篇 × 3 字段 = 60 次 API 调用又慢又贵；一次请求带索引返回全部译文，成本与延迟降一个数量级。
@@ -620,7 +625,7 @@ PaperGrep/
 | 用途 | 依赖 |
 |---|---|
 | 主流程 | `requests` `beautifulsoup4` `urllib3` `dashscope` `openai` |
-| 网页抓取（可选） | `playwright`（`python3 -m playwright install chromium`） |
+| 详情页抓取 / 网页存档 | `playwright`（`python3 -m playwright install chromium`）；`--no-details` 时不依赖 |
 | 查看器 / 备份 | 仅标准库 |
 
 ---

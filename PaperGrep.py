@@ -8,9 +8,9 @@ import sqlite3
 import hashlib
 import plistlib
 import argparse
+import asyncio
 from datetime import datetime, timedelta, timezone
 from io import StringIO
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 from bs4 import BeautifulSoup
@@ -488,24 +488,25 @@ def _parse_article(article, position=None):
     }
 
 
-def fetch_paper_details(paper_url, timeout=20):
-    """Fetch individual paper detail page to extract AI Overview, comments, full abstract."""
+_DETAIL_UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+              '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36')
+# alphaXiv 详情页现已置于 Cloudflare 机器人挑战之后：普通 requests 会收到 403 挑战页
+# （Cf-Mitigated: challenge），拿不到任何正文，必须用真实浏览器（Playwright）访问。
+_PW_LAUNCH_ARGS = ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+                   '--disable-blink-features=AutomationControlled']
+
+
+def _parse_detail_html(html, paper_url):
+    """解析 alphaXiv 详情页（已渲染的 HTML）：提取 AI Overview / 完整摘要 / 评论。"""
     result = {
         'ai_overview_en': '',
         'abstract_en_full': '',
         'comments': [],
         'comment_count': 0,
     }
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        'Accept-Language': 'en-US,en;q=0.9',
-    }
     try:
-        resp = _retry_session.get(paper_url, headers=headers, timeout=timeout)
-        if resp.status_code != 200:
+        if not html:
             return result
-        resp.encoding = resp.apparent_encoding or 'utf-8'
-        html = resp.text
         soup = BeautifulSoup(html, 'html.parser')
 
         # Full abstract: look for "View More" pattern or longer abstract sections
@@ -527,12 +528,12 @@ def fetch_paper_details(paper_url, timeout=20):
             best = max(abstract_candidates, key=len)
             result['abstract_en_full'] = best
 
-        # AI Overview: search for keywords "AI Overview", "Summary", etc.
-        overview_keywords = ['ai overview', 'ai summary', 'overview', 'tl;dr', 'summary', 'ai take']
+        # AI Overview: alphaXiv 在详情页直出 "AI OVERVIEW" 区块（SSR）。
+        _ov_noise = {'ai overview', 'ai summary', 'overview', 'summary', 'copy', 'edit'}
         for text_node in soup.find_all(string=re.compile(r'AI\s*(Overview|Summary)', re.I)):
             parent = text_node.parent
             container = None
-            for _ in range(5):
+            for _ in range(6):
                 if parent is None:
                     break
                 txt = parent.get_text('\n', strip=True)
@@ -540,19 +541,17 @@ def fetch_paper_details(paper_url, timeout=20):
                     container = parent
                     break
                 parent = parent.parent
-            if container:
-                # strip label
-                full = container.get_text('\n', strip=True)
-                for kw in overview_keywords:
-                    idx = full.lower().find(kw)
-                    if idx != -1:
-                        after = full[idx + len(kw):]
-                        after = re.sub(r'^[\s:：\-—•\.]+', '', after)
-                        if len(after) > 30:
-                            result['ai_overview_en'] = after
-                            break
-                if not result['ai_overview_en'] and len(full) > 80:
-                    result['ai_overview_en'] = full
+            if not container:
+                continue
+            # 容器文本形如 "AI OVERVIEW / Copy / Edit / <概述正文>"，剔除标签与按钮噪声
+            lines = [ln.strip() for ln in container.get_text('\n', strip=True).split('\n')]
+            cand = '\n'.join(ln for ln in lines if ln and ln.lower() not in _ov_noise).strip()
+            low = cand.lower()
+            # 该论文尚未生成概述时，页面显示占位文案，需忽略
+            if 'no overview yet' in low or low.startswith('generate overview'):
+                continue
+            if len(cand) > 30:
+                result['ai_overview_en'] = cand
                 break
 
         # Fallback: look for JSON-LD in detail page
@@ -599,6 +598,127 @@ def fetch_paper_details(paper_url, timeout=20):
     except Exception:
         pass
     return result
+
+
+async def _load_detail_html(page, url, attempts=1):
+    """用无头浏览器打开详情页并返回渲染后的 HTML。
+
+    alphaXiv 现在偶发返回 Cloudflare 挑战页（"Just a moment..." / "Quick check"），
+    需等其 JS 自动放行；放行后再等概述区块渲染出来。"""
+    html = ''
+    for attempt in range(attempts):
+        try:
+            await page.goto(url, wait_until='domcontentloaded', timeout=45000)
+        except Exception:
+            pass
+        # 阶段一：等待 Cloudflare 挑战消失（最多 ~20s）
+        cleared = False
+        for _ in range(20):
+            try:
+                html = await page.content() or ''
+            except Exception:
+                # 页面仍在导航/重载（Cloudflare 跳转），取不到内容时继续等待，
+                # 切勿把「取不到」当成「已放行」，否则会误判为空页面。
+                await page.wait_for_timeout(1000)
+                continue
+            if html and not _is_cf_blocked(html):
+                cleared = True
+                break
+            await page.wait_for_timeout(1000)
+        if not cleared:
+            if attempt < attempts - 1:
+                await page.wait_for_timeout(2000)
+            continue
+        # 阶段二：等待概述渲染（最多 ~8s）；万一该论文本就无概述，直接返回
+        for _ in range(8):
+            if 'AI OVERVIEW' in html.upper():
+                return html
+            await page.wait_for_timeout(1000)
+            try:
+                html = await page.content() or html
+            except Exception:
+                pass
+        return html
+    return html
+
+
+def _is_cf_blocked(html):
+    up = (html or '').upper()
+    return ('JUST A MOMENT' in up) or ('QUICK CHECK' in up) or ('CHALLENGES.CLOUDFLARE.COM' in up)
+
+
+async def _fetch_one_detail(browser, url, attempts=2):
+    """抓取单个详情页，返回渲染后的 HTML。
+
+    每次尝试都新建一个 context/page：Cloudflare 挑战失败或 renderer 崩溃（Page
+    crashed / TargetClosedError）时，旧 page 已不可用，必须整体重建后再试。"""
+    html = ''
+    for attempt in range(attempts):
+        ctx = None
+        try:
+            ctx = await browser.new_context(user_agent=_DETAIL_UA, locale='en-US')
+            page = await ctx.new_page()
+            html = await _load_detail_html(page, url)
+            if html:
+                return html
+        except Exception:
+            html = ''
+        finally:
+            if ctx is not None:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+        # 崩溃后短暂等待再重建，避免连续冲击同一浏览器进程
+        await asyncio.sleep(1.5)
+    return html
+
+
+async def _fetch_details_batch_async(items, concurrency=2):
+    from playwright.async_api import async_playwright
+    results = {}
+    failed = set()
+
+    async def run_pass(pending, limit):
+        sem = asyncio.Semaphore(limit)
+
+        async def one(pid, url):
+            async with sem:
+                html = await _fetch_one_detail(browser, url)
+                if html:
+                    results[pid] = await asyncio.to_thread(_parse_detail_html, html, url)
+                else:
+                    results[pid] = {}
+                    failed.add(pid)
+
+        await asyncio.gather(*(one(pid, url) for pid, url in pending))
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True, args=_PW_LAUNCH_ARGS)
+        try:
+            await run_pass(items, concurrency)
+            # 第二轮：把首轮因页面崩溃而未拿到任何 HTML 的条目降为串行重试一次
+            retry = [(pid, url) for pid, url in items if pid in failed]
+            if retry:
+                print(f"[INFO]     详情页首轮有 {len(retry)} 篇异常，降并发串行重试 …")
+                await run_pass(retry, 1)
+        finally:
+            await browser.close()
+    return results
+
+
+def fetch_details_batch(items, concurrency=2):
+    """并发抓取多篇论文详情页，返回 {paper_id: detail_dict}。
+
+    alphaXiv 详情页已启用 Cloudflare 挑战，普通 requests 会被 403 拦截，故改用无头
+    Playwright 浏览器渲染后再解析（AI Overview / 完整摘要 / 评论）。"""
+    if not items:
+        return {}
+    try:
+        return asyncio.run(_fetch_details_batch_async(items, concurrency))
+    except Exception as e:
+        print(f"[WARN] 详情页批量抓取失败：{type(e).__name__}: {e}")
+        return {}
 
 
 def _extract_comments(soup, html_raw, group_uuid=None, paper_host='https://www.alphaxiv.org'):
@@ -1555,21 +1675,10 @@ def sync_papers(conn, fetched_papers, translator, fetch_details=True, category=N
     # 1) Per-paper fetch details (optional) in parallel
     if fetch_details:
         to_fetch = [(p['paper_id'], p['url']) for p in fetched_papers]
-        detail_results = {}
         n = len(to_fetch)
         print(f"[INFO]   并发抓取 {n} 篇论文详情页 (AI Overview / 完整摘要 / 评论) …")
-        done_cnt = 0
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            fut_map = {ex.submit(fetch_paper_details, url): pid for (pid, url) in to_fetch}
-            for fut in as_completed(fut_map):
-                pid = fut_map[fut]
-                try:
-                    detail_results[pid] = fut.result()
-                except Exception:
-                    detail_results[pid] = {}
-                done_cnt += 1
-                if done_cnt % 5 == 0 or done_cnt == n:
-                    print(f"[INFO]     详情页进度 {done_cnt}/{n}")
+        detail_results = fetch_details_batch(to_fetch)
+        print(f"[INFO]     详情页完成 {len(detail_results)}/{n}")
     else:
         detail_results = {}
         print(f"[INFO]   --no-details: 跳过详情页抓取")
@@ -3004,51 +3113,46 @@ def refill_missing_data(conn, translator, args):
     if need_detail_fetch:
         print(f"[INFO] [REFILL 1/3] 并发抓取 {len(need_detail_fetch)} 篇论文详情页，获取 AI Overview 英文原文 …")
         n = len(need_detail_fetch)
-        done_cnt = 0
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            fut_map = {ex.submit(fetch_paper_details, url): (pid, r) for (pid, url, r) in need_detail_fetch}
-            for fut in as_completed(fut_map):
-                pid, orig_r = fut_map[fut]
-                try:
-                    detail = fut.result() or {}
-                    fetched_detail_map[pid] = detail
-                    ov = detail.get('ai_overview_en') or ''
-                    if ov and ov.strip():
-                        comments = detail.get('comments', [])
-                        cc = detail.get('comment_count', len(comments)) if detail else 0
-                        abstract_full = detail.get('abstract_en_full') or ''
-                        prev_en_hash = content_hash(orig_r.get('ai_overview_en') or '')
-                        new_en_hash = content_hash(ov)
-                        if prev_en_hash != new_en_hash:
-                            try:
-                                tfields = json.loads(orig_r.get('translated_fields') or '{}') or {}
-                            except Exception:
-                                tfields = {}
-                            tfields.pop('ai_overview_zh', None)
-                            updates = {
-                                'ai_overview_en': ov,
-                                'ai_overview_hash': new_en_hash,
-                                'translated_fields': json.dumps(tfields, ensure_ascii=False),
-                                'last_updated': now,
-                            }
-                            if cc and str(orig_r.get('comment_count') or '0') != str(max(cc, 0)):
-                                updates['comment_count'] = max(cc, 0)
-                            if abstract_full and len(abstract_full) > len(orig_r.get('abstract_en') or ''):
-                                abs_hash = content_hash(abstract_full)
-                                if (orig_r.get('abstract_hash') or '') != abs_hash:
-                                    updates['abstract_en'] = abstract_full
-                                    updates['abstract_hash'] = abs_hash
-                            set_clause = ', '.join(f"{k}=?" for k in updates)
-                            params = list(updates.values()) + [pid]
-                            c.execute(f"UPDATE papers SET {set_clause} WHERE paper_id=?", params)
-                            if comments:
-                                _sync_comments_for(conn, pid, comments, [], now)
-                            conn.commit()
-                except Exception:
-                    fetched_detail_map[pid] = {}
-                done_cnt += 1
-                if done_cnt % 5 == 0 or done_cnt == n:
-                    print(f"[INFO]     详情页进度 {done_cnt}/{n}")
+        fetched_detail_map = fetch_details_batch([(pid, url) for (pid, url, _r) in need_detail_fetch])
+        got = len([d for d in fetched_detail_map.values() if d and d.get('ai_overview_en')])
+        print(f"[INFO]     详情页完成 {got}/{n}（含 AI Overview）")
+        for (pid, _url, orig_r) in need_detail_fetch:
+            try:
+                detail = fetched_detail_map.get(pid) or {}
+                ov = detail.get('ai_overview_en') or ''
+                if ov and ov.strip():
+                    comments = detail.get('comments', [])
+                    cc = detail.get('comment_count', len(comments)) if detail else 0
+                    abstract_full = detail.get('abstract_en_full') or ''
+                    prev_en_hash = content_hash(orig_r.get('ai_overview_en') or '')
+                    new_en_hash = content_hash(ov)
+                    if prev_en_hash != new_en_hash:
+                        try:
+                            tfields = json.loads(orig_r.get('translated_fields') or '{}') or {}
+                        except Exception:
+                            tfields = {}
+                        tfields.pop('ai_overview_zh', None)
+                        updates = {
+                            'ai_overview_en': ov,
+                            'ai_overview_hash': new_en_hash,
+                            'translated_fields': json.dumps(tfields, ensure_ascii=False),
+                            'last_updated': now,
+                        }
+                        if cc and str(orig_r.get('comment_count') or '0') != str(max(cc, 0)):
+                            updates['comment_count'] = max(cc, 0)
+                        if abstract_full and len(abstract_full) > len(orig_r.get('abstract_en') or ''):
+                            abs_hash = content_hash(abstract_full)
+                            if (orig_r.get('abstract_hash') or '') != abs_hash:
+                                updates['abstract_en'] = abstract_full
+                                updates['abstract_hash'] = abs_hash
+                        set_clause = ', '.join(f"{k}=?" for k in updates)
+                        params = list(updates.values()) + [pid]
+                        c.execute(f"UPDATE papers SET {set_clause} WHERE paper_id=?", params)
+                        if comments:
+                            _sync_comments_for(conn, pid, comments, [], now)
+                        conn.commit()
+            except Exception:
+                pass
 
     c.execute("""
         SELECT paper_id, ai_overview_en, translated_fields
